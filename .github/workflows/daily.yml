@@ -1,9 +1,14 @@
 name: Trae AutoCheckin Daily
 
 on:
-  # 定时签到留给 fork 后自行开启（取消下面两行注释即可）
   schedule:
-    - cron: '23 16 * * *'  # 北京时间 00:23
+    # 关键思路：GitHub 的 schedule 实际会延迟 0.5~3 小时，很难卡准。
+    # 这里铺多个时段覆盖凌晨到早上，签完的场次会秒退，不浪费。
+    - cron: '5 16 * * *'    # 北京 00:05
+    - cron: '0 18 * * *'    # 北京 02:00
+    - cron: '0 19 * * *'    # 北京 03:00
+    - cron: '0 23 * * *'    # 北京 07:00
+    - cron: '40 0 * * *'    # 北京 08:40（兜底）
   workflow_dispatch:
 
 concurrency:
@@ -16,7 +21,7 @@ permissions:
 jobs:
   checkin:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 50
     env:
       TRAE_CACHE_KEY: ${{ secrets.TRAE_CACHE_KEY }}
     steps:
@@ -47,7 +52,7 @@ jobs:
           tar -xf "$RUNNER_TEMP/trae-state.tar" -C .
           rm -f "$RUNNER_TEMP/trae-state.tar"
 
-      - name: Run checkin
+      - name: Run checkin (retry on 9074)
         env:
           TRAE_ACCOUNTS: ${{ secrets.TRAE_ACCOUNTS }}
           TRAE_REFRESH_TOKEN: ${{ secrets.TRAE_REFRESH_TOKEN }}
@@ -55,37 +60,48 @@ jobs:
           TRAE_REFRESH_TOKEN_3: ${{ secrets.TRAE_REFRESH_TOKEN_3 }}
           TRAE_REFRESH_TOKEN_4: ${{ secrets.TRAE_REFRESH_TOKEN_4 }}
           TRAE_REFRESH_TOKEN_5: ${{ secrets.TRAE_REFRESH_TOKEN_5 }}
-          TRAE_REFRESH_TOKEN_6: ${{ secrets.TRAE_REFRESH_TOKEN_6 }}
-          TRAE_REFRESH_TOKEN_7: ${{ secrets.TRAE_REFRESH_TOKEN_7 }}
-          TRAE_REFRESH_TOKEN_8: ${{ secrets.TRAE_REFRESH_TOKEN_8 }}
-          TRAE_REFRESH_TOKEN_9: ${{ secrets.TRAE_REFRESH_TOKEN_9 }}
           TRAE_ACCESS_TOKEN: ${{ secrets.TRAE_ACCESS_TOKEN }}
           TRAE_DEVICE_KEY_PEM: ${{ secrets.TRAE_DEVICE_KEY_PEM }}
           TRAE_DEVICE_PUB_PEM: ${{ secrets.TRAE_DEVICE_PUB_PEM }}
           TRAE_MACHINE_ID: ${{ secrets.TRAE_MACHINE_ID }}
           TRAE_DEVICE_ID: ${{ secrets.TRAE_DEVICE_ID }}
           TRAE_UID: ${{ secrets.TRAE_UID }}
-          TRAE_DEVICE_BRAND: ${{ secrets.TRAE_DEVICE_BRAND }}
-          TRAE_DEVICE_NAME: ${{ secrets.TRAE_DEVICE_NAME }}
-          TRAE_DEVICE_MODEL: ${{ secrets.TRAE_DEVICE_MODEL }}
           TRAE_CLIENT_ID: ${{ secrets.TRAE_CLIENT_ID }}
-          TRAE_ONLY: ${{ secrets.TRAE_ONLY }}
-          TRAE_BATCH: ${{ secrets.TRAE_BATCH }}
-          TRAE_JITTER: ${{ secrets.TRAE_JITTER }}
-          TRAE_COOLDOWN_MIN: ${{ secrets.TRAE_COOLDOWN_MIN }}
-          TRAE_PEAK_HOURS: ${{ secrets.TRAE_PEAK_HOURS }}
-          TRAE_PEAK_COOLDOWN_MIN: ${{ secrets.TRAE_PEAK_COOLDOWN_MIN }}
-          TRAE_CIRCUIT: ${{ secrets.TRAE_CIRCUIT }}
-          TRAE_ROTATE: ${{ secrets.TRAE_ROTATE }}
-          TRAE_VERIFY_CLAIM: ${{ secrets.TRAE_VERIFY_CLAIM }}
+          # 可选：配了对应 Secret 才会推送签到结果
           QYWX_TOKEN: ${{ secrets.QYWX_TOKEN }}
           WECHAT_WEBHOOK: ${{ secrets.WECHAT_WEBHOOK }}
           PLUSPLUS_TOKEN: ${{ secrets.PLUSPLUS_TOKEN }}
-          PLUSHPLUS_TOKEN: ${{ secrets.PLUSHPLUS_TOKEN }}
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        run: python trae_checkin.py
+          # —— 针对 9074 限流的参数 ——
+          # 默认 55 分钟冷却会让重试直接被跳过，这里压到 10 分钟
+          TRAE_COOLDOWN_MIN: '10'
+          TRAE_PEAK_COOLDOWN_MIN: '10'
+          # 把凌晨时段都纳入「早窗」，让重试都用短冷却
+          TRAE_PEAK_HOURS: '0,1,2,3,7'
+        run: |
+          set -uo pipefail
+          today=$(TZ=Asia/Shanghai date +%F)
+          done_today() {
+            [ -f .trae_checkin_state.json ] || return 1
+            [ "$(jq -r '.date // empty' .trae_checkin_state.json 2>/dev/null)" = "$today" ] || return 1
+            [ "$(jq '(.done // {}) | length' .trae_checkin_state.json 2>/dev/null || echo 0)" -gt 0 ]
+          }
+          for i in 1 2 3; do
+            echo "::group::第 $i 次尝试  $(TZ=Asia/Shanghai date '+%F %T') 北京时间"
+            python trae_checkin.py || true
+            echo "::endgroup::"
+            if done_today; then
+              echo "✅ 今日签到已完成，停止重试"
+              exit 0
+            fi
+            if [ "$i" -lt 3 ]; then
+              echo "⏳ 未确认到账（9074 限流），13 分钟后重试…"
+              sleep 780
+            fi
+          done
+          echo "::warning::本轮 3 次尝试都未签成，交给下一个定时场次补签"
 
       - name: Encrypt state
         if: ${{ always() && env.TRAE_CACHE_KEY != '' }}
